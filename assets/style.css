@@ -237,3 +237,13 @@ details.sources summary {
   .kv .k { margin-top: 8px; }
   .toolbar { margin: 0 -16px 8px; padding: 10px 16px; }
 }
+
+/* Keep the app inaccessible before the password has been verified. */
+[hidden] { display: none !important; }
+.access-gate { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--purple-soft); }
+.access-card { width: min(100%, 420px); }
+.access-card h1 { margin-top: 0; color: var(--navy); font-size: 24px; }
+.access-card input { width: 100%; padding: 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+.access-card button { margin-top: 20px; width: 100%; }
+#accessError { color: var(--red); }
+#btnRetry { margin-top: 18px; }

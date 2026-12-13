@@ -8,9 +8,12 @@
  */
 
 require __DIR__ . '/lib.php';
+require __DIR__ . '/auth.php';
+umask(0077);
 
 header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
+header('Cache-Control: no-store');
 
 function wa_out($data, $code = 200) {
     http_response_code($code);
@@ -19,15 +22,14 @@ function wa_out($data, $code = 200) {
 }
 
 function wa_job_dir($jobId) {
-    $jobId = preg_replace('/[^a-f0-9]/', '', $jobId);
-    if ($jobId === '') return null;
+    if (!is_string($jobId) || !preg_match('/^[a-f0-9]{24}$/D', $jobId)) return null;
     return WA_JOB_ROOT . '/' . $jobId;
 }
 
 function wa_prune_stale($maxAgeSec = 3600) {
     if (!is_dir(WA_JOB_ROOT)) return;
     foreach (glob(WA_JOB_ROOT . '/*') ?: [] as $d) {
-        if (is_dir($d) && (time() - @filemtime($d) > $maxAgeSec)) {
+        if (is_dir($d) && (time() - @filemtime($d . '/job.json') > $maxAgeSec)) {
             wa_rrmdir($d);
         }
     }
@@ -38,7 +40,7 @@ function wa_active_jobs($max = 4) {
     if (is_dir(WA_JOB_ROOT)) {
         foreach (glob(WA_JOB_ROOT . '/*/job.json') ?: [] as $f) {
             $s = @json_decode(@file_get_contents($f), true);
-            if (is_array($s) && empty($s['done']) && isset($s['heartbeat']) && (time() - $s['heartbeat'] < 180)) {
+            if (is_array($s) && empty($s['done']) && isset($s['heartbeat']) && (time() - $s['heartbeat'] < WA_STALE_SECONDS)) {
                 $active++;
             }
         }
@@ -46,16 +48,22 @@ function wa_active_jobs($max = 4) {
     return $active >= $max;
 }
 
+if (!wa_authorized($_SERVER['HTTP_X_WA_PASSWORD'] ?? null)) wa_out(['error' => 'Enter the page password to continue.'], 401);
+
 $action = $_GET['action'] ?? ($_POST['action'] ?? '');
 
 try {
-    if (!is_dir(WA_JOB_ROOT)) @mkdir(WA_JOB_ROOT, 0775, true);
+    if ($action === 'auth') wa_out(['ok' => true]);
+    if (!is_dir(WA_JOB_ROOT) && !mkdir(WA_JOB_ROOT, 0700, true)) throw new RuntimeException('Could not create analysis storage. Check WA_JOB_ROOT permissions.');
 
     switch ($action) {
         case 'status':
             $dir = wa_job_dir($_GET['job'] ?? '');
             if (!$dir || !is_file($dir . '/job.json')) wa_out(['error' => 'Job not found.'], 404);
             $s = json_decode(file_get_contents($dir . '/job.json'), true);
+            if ($s && empty($s['done']) && time() - ($s['heartbeat'] ?? 0) > (($s['phase'] ?? '') === 'queued' ? 30 : WA_STALE_SECONDS)) {
+                $s = wa_update_status($dir, ['done' => true, 'success' => false, 'phase' => 'error', 'error' => 'The analysis worker stopped responding. Please try again.']);
+            }
             wa_out($s ?: ['error' => 'Job not found.'], $s ? 200 : 404);
             break;
 
@@ -68,13 +76,24 @@ try {
             break;
 
         case 'cleanup':
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') wa_out(['error' => 'Use POST.'], 405);
             $dir = wa_job_dir($_POST['job'] ?? '');
-            if ($dir && is_dir($dir)) wa_rrmdir($dir);
+            if ($dir && is_dir($dir)) {
+                $status = json_decode(@file_get_contents($dir . '/job.json'), true);
+                if (empty($status['done'])) wa_out(['error' => 'The analysis is still running.'], 409);
+                wa_rrmdir($dir);
+            }
             wa_out(['ok' => true]);
             break;
 
         case 'analyze':
             if ($_SERVER['REQUEST_METHOD'] !== 'POST') wa_out(['error' => 'Use POST.'], 405);
+            $cfg = wa_config(); // Fail before accepting a job when credentials are absent.
+            if (!function_exists('exec')) throw new RuntimeException('Background workers require PHP exec().');
+            $phpBin = $cfg['php_binary'] ?? (PHP_SAPI === 'cli-server' ? PHP_BINARY : PHP_BINDIR . '/php');
+            if (!is_executable($phpBin)) throw new RuntimeException('Configure WA_PHP_BINARY with the PHP CLI executable.');
+            $queueLock = fopen(WA_JOB_ROOT . '/queue.lock', 'c');
+            if (!$queueLock || !flock($queueLock, LOCK_EX)) throw new RuntimeException('Could not lock the analysis queue.');
             if (wa_active_jobs()) wa_out(['error' => 'The server is busy with other analyses. Please wait a moment and try again.'], 429);
 
             $focus = trim((string)($_POST['focus'] ?? ''));
@@ -111,7 +130,7 @@ try {
             wa_prune_stale();
             $jobId = bin2hex(random_bytes(12));
             $dir = WA_JOB_ROOT . '/' . $jobId;
-            @mkdir($dir, 0775, true);
+            if (!mkdir($dir, 0700, true)) throw new RuntimeException('Could not create analysis storage.');
 
             wa_write_json($dir . '/messages.json', $messages);
             wa_write_json($dir . '/meta.json', [
@@ -121,19 +140,16 @@ try {
             ]);
             wa_update_status($dir, ['progress' => 3, 'phase' => 'queued', 'message' => 'Starting analysis…']);
 
-            // PHP_BINARY under Apache (mod_php) points at the httpd binary, not the CLI.
-            // Use the CLI php so the worker runs standalone and detaches cleanly.
-            $phpBin = (defined('PHP_BINARY') && PHP_BINARY && stripos(PHP_BINARY, 'apache') === false)
-                ? PHP_BINARY
-                : '/usr/bin/php';
-            if (!is_executable($phpBin)) $phpBin = '/usr/bin/php8.3';
-            $cmd = sprintf(
-                'nohup setsid %s %s %s > /dev/null 2>&1 </dev/null &',
-                escapeshellcmd($phpBin),
-                escapeshellcmd(__DIR__ . '/worker.php'),
-                escapeshellarg($jobId)
-            );
-            exec($cmd);
+            // nohup detaches on both Linux and macOS; do not execute php-fpm/httpd.
+            $cmd = sprintf('nohup %s %s %s > /dev/null 2>&1 < /dev/null &',
+                escapeshellarg($phpBin), escapeshellarg(__DIR__ . '/worker.php'), escapeshellarg($jobId));
+            exec($cmd, $output, $exitCode);
+            flock($queueLock, LOCK_UN);
+            fclose($queueLock);
+            if ($exitCode !== 0) {
+                wa_rrmdir($dir);
+                throw new RuntimeException('Could not launch the analysis worker.');
+            }
 
             wa_out([
                 'job_id' => $jobId,

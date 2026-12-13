@@ -9,6 +9,8 @@
     jobId: null,
     report: null,
     pollTimer: null,
+    polling: false,
+    pollFailures: 0,
     flowCounter: 0,
   };
 
@@ -18,7 +20,7 @@
   function cacheEls() {
     ['screen-upload', 'screen-progress', 'screen-results', 'dropzone', 'fileInput',
      'dzTitle', 'focusInput', 'createBtn', 'errorBanner', 'bar', 'pct', 'phaseMsg',
-     'progressMeta', 'progressError', 'toolbar', 'btnCopy', 'btnPdf', 'btnSvg', 'btnPng',
+     'progressMeta', 'progressError', 'progressSpinner', 'btnRetry', 'toolbar', 'btnCopy', 'btnPdf', 'btnSvg', 'btnPng',
      'btnRefine', 'btnClear', 'resultError', 'r-title', 'r-meta', 'r-purpose', 'r-trigger',
      'r-completion', 'sop-list', 'btnAddStep', 'flowchart', 'flowStale', 'watchout-list',
      'clarify-list', 'clarify-section', 'sources-details', 'sources-list',
@@ -31,7 +33,7 @@
     window.mermaid.initialize({
       startOnLoad: false,
       theme: 'base',
-      securityLevel: 'loose',
+      securityLevel: 'strict',
       flowchart: { useMaxWidth: true, htmlLabels: false, curve: 'basis', padding: 14 },
       themeVariables: {
         fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif',
@@ -45,7 +47,7 @@
   }
 
   function esc(s) {
-    return String(s == null ? '' : s).replace(/"/g, "'").replace(/\n+/g, ' ').trim();
+    return String(s == null ? '' : s).replace(/[#&<>"|{}\[\]\\]/g, function (c) { return '#' + c.charCodeAt(0) + ';'; }).replace(/\n+/g, ' ').trim();
   }
 
   function resolveGoto(goto, steps) {
@@ -74,18 +76,17 @@
       var nextN = (j + 1 < steps.length) ? 's' + (j + 2) : 'fin';
       var isDec = steps[j].decision && steps[j].branches && steps[j].branches.length;
       if (isDec) {
-        var hasForward = false;
+
         for (var b = 0; b < steps[j].branches.length; b++) {
           var g = resolveGoto(steps[j].branches[b].goto, steps) || nextN;
-          if (g === nextN) hasForward = true;
-          lines.push('  ' + sn + ' -->|' + esc(steps[j].branches[b].label) + '| ' + g);
+          lines.push('  ' + sn + ' -->|"' + esc(steps[j].branches[b].label) + '"| ' + g);
         }
-        if (!hasForward) lines.push('  ' + sn + ' --> ' + nextN);
       } else {
         lines.push('  ' + sn + ' --> ' + nextN);
       }
     }
     if (steps.length > 0) lines.push('  start --> s1');
+    else lines.push('  start --> fin');
 
     lines.push('classDef start fill:#533afd,stroke:#533afd,color:#ffffff,font-weight:600;');
     lines.push('classDef fin fill:#061b31,stroke:#061b31,color:#ffffff,font-weight:600;');
@@ -99,11 +100,14 @@
     if (!r || !window.mermaid) return;
     var code = buildMermaid(r.steps, r.trigger, r.completion);
     state.flowCounter++;
-    var id = 'wa-flow-' + state.flowCounter;
+    var version = state.flowCounter;
+    var id = 'wa-flow-' + version;
     try {
       var res = await window.mermaid.render(id, code);
+      if (version !== state.flowCounter) return;
       els.flowchart.innerHTML = res.svg || '';
     } catch (e) {
+      if (version !== state.flowCounter) return;
       els.flowchart.innerHTML = '<div class="privacy">Could not draw the flowchart. Try editing a step to simplify it.</div>';
     }
   }
@@ -147,6 +151,7 @@
   function setFile(f) {
     var ok = /\.(txt|zip)$/i.test(f.name);
     if (!ok) { showError(els.errorBanner, 'Please choose a .txt or .zip WhatsApp chat export.'); return; }
+    if (f.size > 25 * 1024 * 1024) { showError(els.errorBanner, 'The file is too large (max 25 MB).'); return; }
     state.file = f;
     state.fileName = f.name;
     showError(els.errorBanner, '');
@@ -173,6 +178,10 @@
 
   /* ---------------- create / analyze ---------------- */
   async function createSop() {
+    if (els.createBtn.disabled) return;
+    showError(els.progressError, '');
+    els.btnRetry.hidden = true;
+    els.progressSpinner.hidden = false;
     var focus = els.focusInput.value.trim();
     if (!state.file) { showError(els.errorBanner, 'Please upload a WhatsApp chat export first.'); return; }
     if (!focus) { showError(els.errorBanner, 'Please describe the process you want to document.'); return; }
@@ -189,13 +198,13 @@
     show('screen-progress');
     setProgress(0, 'Uploading and parsing…', '');
     try {
-      var resp = await fetch('api.php', { method: 'POST', body: fd });
+      var resp = await window.waFetch('api.php', { method: 'POST', body: fd });
       var data = await resp.json();
       if (!resp.ok || data.error) throw new Error(data.error || 'Upload failed.');
       state.jobId = data.job_id;
       els.progressMeta.textContent = data.message_count + ' messages · ' + fmtSize(data.total_chars) +
         (data.chunk_count > 1 ? ' · analyzed in ' + data.chunk_count + ' parts' : '');
-      sessionStorage.setItem('wa_job', JSON.stringify({ jobId: data.job_id, focus: focus, fileName: state.fileName }));
+      try { sessionStorage.setItem('wa_job', JSON.stringify({ jobId: data.job_id, focus: focus, fileName: state.fileName })); } catch (_) {}
       startPolling();
     } catch (e) {
       els.createBtn.disabled = false;
@@ -209,39 +218,52 @@
     els.bar.style.width = pct + '%';
     els.pct.textContent = pct + '%';
     els.phaseMsg.textContent = msg;
-    if (meta) els.progressMeta.textContent = meta;
+    if (meta !== undefined) els.progressMeta.textContent = meta;
   }
 
   function startPolling() {
     stopPolling();
+    state.pollFailures = 0;
     state.pollTimer = setInterval(pollStatus, 1800);
     pollStatus();
   }
   function stopPolling() { if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; } }
 
   async function pollStatus() {
-    if (!state.jobId) return;
+    if (!state.jobId || state.polling) return;
+    state.polling = true;
     try {
-      var resp = await fetch('api.php?action=status&job=' + state.jobId);
+      var resp = await window.waFetch('api.php?action=status&job=' + state.jobId);
       if (resp.status === 404) { failJob('The analysis job was lost. Please try again.'); return; }
+      if (!resp.ok) throw new Error('Could not check the analysis status.');
       var s = await resp.json();
+      state.pollFailures = 0;
       setProgress(s.progress || 0, s.message || s.phase || '', els.progressMeta.textContent);
       if (s.error || s.phase === 'error' || (s.done && s.success === false)) {
         failJob(s.error || 'Analysis failed.');
+        cleanupJob();
         return;
       }
-      if (s.done && s.success) {
-        stopPolling();
-        await loadResult();
-      }
+      if (s.done && s.success) { stopPolling(); await loadResult(); }
     } catch (e) {
-      /* transient network error — keep polling */
-    }
+      if (++state.pollFailures >= 5) failJob('Connection lost. Refresh to resume this analysis, or go back to try again.', true);
+    } finally { state.polling = false; }
   }
 
-  function failJob(msg) {
+  function forgetJob() { try { sessionStorage.removeItem('wa_job'); } catch (_) {} }
+  async function cleanupJob() {
+    if (!state.jobId) return;
+    var fd = new FormData();
+    fd.append('action', 'cleanup');
+    fd.append('job', state.jobId);
+    try { await window.waFetch('api.php', { method: 'POST', body: fd }); } catch (_) {}
+  }
+
+  function failJob(msg, resumable) {
     stopPolling();
-    sessionStorage.removeItem('wa_job');
+    if (!resumable) forgetJob();
+    els.btnRetry.hidden = false;
+    els.progressSpinner.hidden = true;
     els.createBtn.disabled = false;
     els.createBtn.textContent = 'Create SOP';
     show('screen-progress');
@@ -250,11 +272,12 @@
 
   async function loadResult() {
     try {
-      var resp = await fetch('api.php?action=result&job=' + state.jobId);
+      var resp = await window.waFetch('api.php?action=result&job=' + state.jobId);
       var r = await resp.json();
       if (!resp.ok || r.error) throw new Error(r.error || 'Could not load the result.');
       state.report = r;
-      sessionStorage.removeItem('wa_job');
+      await cleanupJob();
+      forgetJob();
       renderReport();
       show('screen-results');
       els.createBtn.disabled = false;
@@ -289,6 +312,7 @@
 
   function renderSteps() {
     var r = state.report;
+    els['r-meta'].textContent = r.steps.length + ' steps · from ' + (r.sources.length || 0) + ' supporting messages';
     var list = els['sop-list'];
     list.innerHTML = '';
     r.steps.forEach(function (st, i) {
@@ -323,16 +347,16 @@
   function bindStepEvents() {
     // Action text edits (bound by data-step index).
     els['sop-list'].querySelectorAll('[data-field="action"]').forEach(function (el) {
-      el.addEventListener('input', debounce(function () {
+      el.addEventListener('input', function () {
         var i = parseInt(el.dataset.step, 10);
         state.report.steps[i].action = el.textContent.trim() || '(untitled step)';
         markFlowStale();
         renderFlowchart();
-      }, 500));
+      });
     });
     // Meta chips (bound by data-step = step id).
     els['sop-list'].querySelectorAll('[data-field="role"], [data-field="approval"], [data-field="tool"], [data-field="handoff"]').forEach(function (el) {
-      el.addEventListener('input', debounce(function () {
+      el.addEventListener('input', function () {
         var id = el.dataset.step;
         var field = el.dataset.field;
         var step = state.report.steps.find(function (s) { return String(s.id) === String(id); });
@@ -340,7 +364,7 @@
         var labelRe = /^[^:]*:\s*/;
         var val = el.textContent.replace(labelRe, '').trim();
         step[field] = val || null;
-      }, 400));
+      });
     });
     els['sop-list'].querySelectorAll('[data-del]').forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -364,6 +388,7 @@
     for (var j = 0; j < steps.length; j++) {
       steps[j].id = String(j + 1);
       if (steps[j].branches) {
+        steps[j].branches = steps[j].branches.filter(function (branch) { return map[String(branch.goto || '')]; });
         for (var b = 0; b < steps[j].branches.length; b++) {
           var g = String(steps[j].branches[b].goto || '');
           steps[j].branches[b].goto = map[g] || '';
@@ -410,10 +435,10 @@
   /* ---------------- editable report fields ---------------- */
   function bindReportFields() {
     [['r-title', 'title'], ['r-purpose', 'purpose'], ['r-trigger', 'trigger'], ['r-completion', 'completion']].forEach(function (pair) {
-      els[pair[0]].addEventListener('input', debounce(function () {
+      els[pair[0]].addEventListener('input', function () {
         state.report[pair[1]] = els[pair[0]].textContent.trim();
         if (pair[1] === 'trigger' || pair[1] === 'completion') { markFlowStale(); renderFlowchart(); }
-      }, 400));
+      });
     });
     els.btnAddStep.addEventListener('click', function () {
       var nextId = String(state.report.steps.length + 1);
@@ -545,9 +570,12 @@
         doc.setFontSize(size);
         doc.setTextColor(color[0], color[1], color[2]);
         var lines = doc.splitTextToSize(str || '', maxW);
-        ensure(lineH(size) * lines.length);
-        doc.text(lines, margin, y);
-        y += lineH(size) * lines.length + (gap || 4);
+        lines.forEach(function (line) {
+          ensure(lineH(size));
+          doc.text(line, margin, y);
+          y += lineH(size);
+        });
+        y += gap || 4;
       }
       var navy = [6, 27, 49], ink = [60, 66, 87], muted = [107, 114, 128], purple = [83, 58, 253];
 
@@ -607,14 +635,14 @@
         var fd = new FormData();
         fd.append('action', 'cleanup');
         fd.append('job', state.jobId);
-        fetch('api.php', { method: 'POST', body: fd });
+        await window.waFetch('api.php', { method: 'POST', body: fd });
       } catch (e) {}
     }
     state.jobId = null;
     state.report = null;
     state.file = null;
     state.fileName = '';
-    sessionStorage.removeItem('wa_job');
+    forgetJob();
     els.focusInput.value = '';
     els.fileInput.value = '';
     clearFile();
@@ -636,12 +664,6 @@
     els.focusInput.focus();
   }
 
-  /* ---------------- helpers ---------------- */
-  function debounce(fn, ms) {
-    var t;
-    return function () { var a = arguments, self = this; clearTimeout(t); t = setTimeout(function () { fn.apply(self, a); }, ms); };
-  }
-
   /* ---------------- boot ---------------- */
   function boot() {
     cacheEls();
@@ -658,6 +680,7 @@
     els.btnPng.addEventListener('click', downloadPng);
     els.btnClear.addEventListener('click', clearAll);
     els.btnRefine.addEventListener('click', refineFocus);
+    els.btnRetry.addEventListener('click', function () { forgetJob(); refineFocus(); });
 
     // Tabs.
     document.querySelectorAll('.tab').forEach(function (t) {

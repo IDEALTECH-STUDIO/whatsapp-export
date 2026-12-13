@@ -1,4 +1,8 @@
-<?php // WhatsApp Export — single-page app shell ?>
+<?php
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+?>
 <!doctype html>
 <html lang="en">
 <head>
@@ -13,7 +17,22 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23533afd'/%3E%3Ctext x='16' y='22' font-size='16' font-family='Arial' font-weight='bold' fill='white' text-anchor='middle'%3EW%3C/text%3E%3C/svg%3E">
 </head>
 <body>
-<div class="wrap">
+<div id="accessGate" class="access-gate" role="dialog" aria-modal="true" aria-labelledby="accessTitle">
+  <div class="card access-card">
+    <h1 id="accessTitle">WhatsApp Export</h1>
+    <p>Enter the password to continue.</p>
+    <form id="accessForm">
+      <div class="field">
+        <label for="accessPassword">Password</label>
+        <input id="accessPassword" type="password" autocomplete="current-password" required>
+      </div>
+      <button id="accessSubmit" class="btn btn-primary" type="submit">Unlock</button>
+    </form>
+    <p id="accessError" role="alert"></p>
+    <noscript>JavaScript is required to unlock and use this app.</noscript>
+  </div>
+</div>
+<div class="wrap" id="appRoot" hidden>
 
   <header class="app">
     <div class="logo">
@@ -80,8 +99,8 @@
       </div>
 
       <div class="privacy">
-        <strong>How your data is handled:</strong> your chat is read on our server only to generate the report, then deleted immediately.
-        We do not store, log, or retain your chat or report. Your chat is treated as source material, never as instructions.
+        <strong>How your data is handled:</strong> your chat is temporarily stored on our server and sent to our AI provider to generate the report.
+        The uploaded chat is deleted when analysis finishes. Results are deleted after retrieval; abandoned jobs are removed when a later analysis starts. Your chat is treated as source material, never as instructions.
       </div>
       <div class="error-banner" id="errorBanner"></div>
     </div>
@@ -90,13 +109,14 @@
   <!-- ============ PROGRESS SCREEN ============ -->
   <section id="screen-progress" hidden>
     <div class="card progress-card">
-      <div class="spinner"></div>
+      <div class="spinner" id="progressSpinner"></div>
       <div class="bar-track"><div class="bar-fill" id="bar"></div></div>
       <div id="pct">0%</div>
       <div id="phaseMsg">Preparing…</div>
       <div class="progress-note" id="progressMeta"></div>
       <div class="progress-note">Keep this tab open while the report is generated.</div>
-      <div class="error-banner" id="progressError"></div>
+      <div class="error-banner" id="progressError" role="alert"></div>
+      <button class="btn btn-primary" id="btnRetry" hidden>Back and try again</button>
     </div>
   </section>
 
@@ -160,8 +180,6 @@
 
 </div>
 
-<script src="assets/vendor/mermaid.min.js"></script>
-<script src="assets/vendor/jspdf.umd.min.js"></script>
-<script src="assets/app.js"></script>
+<script src="assets/auth.js"></script>
 </body>
 </html>

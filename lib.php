@@ -4,12 +4,27 @@
  * Required by api.php and worker.php. Must live under /var/www/stage (open_basedir).
  */
 
-define('WA_JOB_ROOT', '/var/www/stage/.tmp/wa-export');
+define('WA_JOB_ROOT', getenv('WA_JOB_ROOT') ?: '/var/www/stage/.tmp/wa-export');
 define('WA_MAX_CHUNK_CHARS', 14000);
 define('WA_MAX_UPLOAD_BYTES', 25 * 1024 * 1024);
+define('WA_STALE_SECONDS', 900);
 
 function wa_config() {
-    $c = require __DIR__ . '/config.php';
+    $path = __DIR__ . '/config.php';
+    $c = is_file($path) ? require $path : [];
+    if (!is_array($c)) throw new RuntimeException('Invalid server AI configuration.');
+    foreach (['api_key' => 'WA_API_KEY', 'base_url' => 'WA_BASE_URL', 'model' => 'WA_MODEL', 'php_binary' => 'WA_PHP_BINARY'] as $key => $env) {
+        if (getenv($env) !== false) $c[$key] = getenv($env);
+    }
+    $c += ['api_key' => '', 'base_url' => 'https://api.cheaperinference.com/v1', 'model' => 'deepseek-v4-pro'];
+    // Upgrade the original Flash configuration without replacing its provider/key.
+    if (in_array($c['model'], ['deepseek/deepseek-v4-flash', 'deepseek-v4-flash'], true)) $c['model'] = 'deepseek-v4-pro';
+    $c['api_key'] = trim((string)$c['api_key']);
+    if ($c['api_key'] === '' || $c['api_key'] === 'sk-...' || preg_match('/[\r\n]/', $c['api_key'])) {
+        throw new RuntimeException('The server API key is missing or invalid. Configure WA_API_KEY or api_key in config.php.');
+    }
+    $c['base_url'] = rtrim((string)$c['base_url'], '/');
+    if (parse_url($c['base_url'], PHP_URL_SCHEME) !== 'https') throw new RuntimeException('The AI base URL must use HTTPS.');
     return $c;
 }
 
@@ -42,48 +57,29 @@ function mb_check_encoding_soft($s) {
 /* ---------- ZIP extraction (no zip ext / mbstring) ---------- */
 
 function wa_extract_zip_text($zipPath) {
-    $tmp = WA_JOB_ROOT . '/unzip-' . bin2hex(random_bytes(6));
-    @mkdir($tmp, 0775, true);
-    $out = [];
-    $rc = 0;
-    // Prefer the unzip binary; fall back to PharData.
-    if (function_exists('exec')) {
-        exec(sprintf('unzip -o %s -d %s 2>&1', escapeshellarg($zipPath), escapeshellarg($tmp)), $out, $rc);
-    }
-    if ($rc !== 0 || !is_dir($tmp)) {
-        // PharData fallback (phar ext is present).
-        try {
-            $phar = new PharData($zipPath);
-            $phar->extractTo($tmp, null, true);
-        } catch (Throwable $e) {
-            wa_rrmdir($tmp);
-            throw new Exception('Could not read the ZIP archive. Please export again and choose "Without Media", or upload the .txt file directly.');
+    // Read a bounded text entry without extracting arbitrary paths or media.
+    $copy = WA_JOB_ROOT . '/archive-' . bin2hex(random_bytes(8)) . '.zip';
+    if (!copy($zipPath, $copy)) throw new RuntimeException('Could not read the uploaded ZIP.');
+    try {
+        $archive = new PharData($copy);
+        $files = [];
+        $entries = 0;
+        foreach (new RecursiveIteratorIterator($archive) as $file) {
+            if (++$entries > 10000) throw new RuntimeException('The ZIP contains too many files. Export Without Media.');
+            if (!$file->isFile() || $file->isLink() || !preg_match('/\.txt$/i', $file->getFilename())) continue;
+            if ($file->getSize() > WA_MAX_UPLOAD_BYTES) throw new RuntimeException('The text inside the ZIP is too large (max 25 MB).');
+            $files[] = ['path' => $file->getPathname(), 'size' => $file->getSize(), 'chat' => stripos($file->getFilename(), 'chat') !== false];
         }
+        if (!$files) throw new RuntimeException('No .txt file found inside the ZIP. Upload the chat .txt directly instead.');
+        usort($files, function ($a, $b) { return ($b['chat'] <=> $a['chat']) ?: ($b['size'] <=> $a['size']); });
+        $text = file_get_contents($files[0]['path'], false, null, 0, WA_MAX_UPLOAD_BYTES + 1);
+        if ($text === false || strlen($text) > WA_MAX_UPLOAD_BYTES) throw new RuntimeException('Could not read the ZIP text within the 25 MB limit.');
+        return wa_to_utf8($text);
+    } catch (UnexpectedValueException $e) {
+        throw new RuntimeException('Could not read the ZIP archive. Export Without Media, or upload the .txt file directly.');
+    } finally {
+        @unlink($copy);
     }
-    $files = wa_find_files($tmp, '/\.txt$/i');
-    if (!$files) {
-        wa_rrmdir($tmp);
-        throw new Exception('No .txt file found inside the ZIP. Upload the chat .txt directly instead.');
-    }
-    // Prefer the chat file: largest .txt, or one named *_chat.txt.
-    usort($files, function ($a, $b) { return filesize($b) - filesize($a); });
-    $pick = null;
-    foreach ($files as $f) {
-        if (stripos(basename($f), 'chat') !== false) { $pick = $f; break; }
-    }
-    if ($pick === null) $pick = $files[0];
-    $text = wa_to_utf8(file_get_contents($pick));
-    wa_rrmdir($tmp);
-    return $text;
-}
-
-function wa_find_files($dir, $re) {
-    $out = [];
-    $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS));
-    foreach ($it as $f) {
-        if ($f->isFile() && preg_match($re, $f->getFilename())) $out[] = $f->getPathname();
-    }
-    return $out;
 }
 
 function wa_rrmdir($dir) {
@@ -98,7 +94,7 @@ function wa_rrmdir($dir) {
 /* ---------- WhatsApp parser ---------- */
 
 function wa_parse_whatsapp($raw) {
-    $raw = wa_to_utf8($raw);
+    $raw = preg_replace('/[\x{200e}\x{200f}\x{202a}-\x{202e}\x{feff}]/u', '', wa_to_utf8($raw));
     $lines = preg_split('/\R/u', $raw);
     $msgs = [];
     $prev = null;
@@ -144,72 +140,115 @@ function wa_is_noise($text) {
         'waiting for this message',
     ];
     foreach ($patterns as $p) {
-        if (strpos($t, $p) !== false) return true;
+        if (strpos($t, $p) !== false && strpos($t, "\n") === false && strlen($t) < 180) return true;
     }
     return false;
 }
 
 /* ---------- AI client (OpenAI-compatible; curl ext absent) ---------- */
 
-function wa_ai_chat($cfg, $messages, $maxTokens = 4096, $temperature = 0.2) {
+class WaAiException extends RuntimeException {
+    public $retryable;
+    public $increaseBudget;
+    public function __construct($message, $retryable = true, $increaseBudget = false) {
+        parent::__construct($message);
+        $this->retryable = $retryable;
+        $this->increaseBudget = $increaseBudget;
+    }
+}
+
+function wa_ai_chat($cfg, $messages, $maxTokens = 8192, $temperature = 0.2) {
     $payload = [
-        'model' => $cfg['model'],
-        'temperature' => $temperature,
-        'max_tokens' => $maxTokens,
-        'messages' => $messages,
+        'model' => $cfg['model'], 'temperature' => $temperature,
+        'max_tokens' => $maxTokens, 'messages' => $messages,
+        'response_format' => ['type' => 'json_object'],
     ];
+    if (stripos($cfg['model'], 'deepseek') !== false) {
+        $payload['thinking'] = ['type' => 'disabled'];
+        $payload['reasoning_effort'] = 'none';
+    }
     $ctx = stream_context_create([
         'http' => [
             'method' => 'POST',
             'header' => "Content-Type: application/json\r\nAuthorization: Bearer " . $cfg['api_key'] . "\r\nAccept: application/json\r\n",
-            'content' => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-            'timeout' => 240,
-            'ignore_errors' => true,
+            'content' => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+            'timeout' => 240, 'ignore_errors' => true, 'follow_location' => 0,
         ],
         'ssl' => ['verify_peer' => true, 'verify_peer_name' => true],
     ]);
     $body = @file_get_contents($cfg['base_url'] . '/chat/completions', false, $ctx);
-    if ($body === false) {
-        throw new Exception('Could not reach the AI service. Please try again.');
+    // PHP sets response headers in this function's local scope.
+    $status = wa_http_status($http_response_header ?? []);
+    if ($body === false && $status === 0) throw new WaAiException('Could not reach the AI service. Please try again.');
+    return wa_ai_content($body === false ? '' : $body, $status);
+}
+
+function wa_ai_content($body, $status) {
+    if ($status < 200 || $status >= 300) {
+        $messages = [401 => 'The AI service rejected the API key. Check the server configuration.',
+            403 => 'The API key does not have permission to use this model.',
+            402 => 'The AI account has insufficient credit.',
+            404 => 'The configured AI model or endpoint was not found.',
+            429 => 'The AI service is busy or rate limited. Please try again shortly.'];
+        throw new WaAiException($messages[$status] ?? ('AI service error (HTTP ' . $status . ').'), $status === 0 || $status === 408 || $status === 429 || $status >= 500);
     }
     $json = json_decode($body, true);
-    $httpStatus = wa_http_status();
-    if (!is_array($json) || isset($json['error']) || ($httpStatus >= 400)) {
-        $msg = isset($json['error']['message']) ? $json['error']['message'] : ('AI service error (HTTP ' . $httpStatus . ')');
-        throw new Exception('AI error: ' . $msg);
-    }
-    $content = isset($json['choices'][0]['message']['content']) ? $json['choices'][0]['message']['content'] : '';
-    if (trim($content) === '') {
-        throw new Exception('The AI returned an empty response. Please try again.');
-    }
+    if (!is_array($json) || isset($json['error'])) throw new WaAiException('The AI service returned an invalid response.');
+    $choice = $json['choices'][0] ?? [];
+    if (($choice['finish_reason'] ?? '') === 'length') throw new WaAiException('The AI response exceeded its output limit. Please try again.', true, true);
+    if (($choice['finish_reason'] ?? '') === 'content_filter' || !empty($choice['message']['refusal'])) throw new WaAiException('The AI service declined to analyze this conversation.', false);
+    $content = $choice['message']['content'] ?? '';
+    if (is_array($content)) $content = implode('', array_map(function ($part) { return is_array($part) && ($part['type'] ?? '') === 'text' ? ($part['text'] ?? '') : ''; }, $content));
+    // Never use reasoning as a substitute for a final structured answer.
+    if (!is_string($content) || trim($content) === '') throw new WaAiException('The AI returned an empty answer after retrying. Please try again.', true, true);
     return $content;
 }
 
-function wa_http_status() {
+function wa_http_status($headers) {
     $code = 0;
-    if (!empty($GLOBALS['http_response_header']) || isset($http_response_header)) {
-        $headers = isset($http_response_header) ? $http_response_header : $GLOBALS['http_response_header'];
-        foreach ($headers as $h) {
-            if (preg_match('#^HTTP/\S+\s+(\d{3})#', $h, $m)) $code = (int)$m[1];
-        }
-    }
+    foreach ($headers as $h) if (preg_match('#^HTTP/\S+\s+(\d{3})#', $h, $m)) $code = (int)$m[1];
     return $code;
 }
 
-function wa_ai_json($cfg, $messages, $maxTokens = 4096, $attempts = 2) {
-    $last = null;
+function wa_ai_json($cfg, $messages, $maxTokens = 8192, $attempts = 3, $schema = 'report', $chat = null) {
     for ($i = 0; $i < $attempts; $i++) {
         try {
-            $content = wa_ai_chat($cfg, $messages, $maxTokens);
-            $data = wa_extract_json($content);
-            if ($data !== null) return $data;
-            $last = new Exception('AI response was not valid JSON.');
-        } catch (Throwable $e) {
-            $last = $e;
+            $data = wa_extract_json(($chat ?? 'wa_ai_chat')($cfg, $messages, $maxTokens));
+            if (!wa_valid_ai_data($data, $schema)) throw new WaAiException('The AI response did not contain a valid ' . $schema . '. Please try again.');
+            return $data;
+        } catch (WaAiException $e) {
+            if (!$e->retryable || $i + 1 >= $attempts) throw $e;
+            if ($e->increaseBudget) $maxTokens = min($maxTokens * 2, 32768);
+            sleep(1 << $i);
         }
-        sleep(1);
     }
-    throw $last ?: new Exception('AI analysis failed.');
+    throw new RuntimeException('AI analysis failed.');
+}
+
+function wa_valid_ai_data($data, $schema) {
+    if (!is_array($data)) return false;
+    $fields = $schema === 'extraction' ? ['notes', 'warnings', 'missing'] : ['steps', 'watchOut', 'needsClarification'];
+    foreach ($fields as $key) if (!isset($data[$key]) || !is_array($data[$key]) || !array_is_list($data[$key])) return false;
+    foreach ($schema === 'extraction' ? ['warnings', 'missing'] : ['watchOut', 'needsClarification'] as $key) {
+        foreach ($data[$key] as $item) if (!is_string($item)) return false;
+    }
+    if ($schema === 'extraction') {
+        foreach ($data['notes'] as $note) if (!is_array($note) || !is_string($note['text'] ?? null) || !is_array($note['msg_ids'] ?? null)) return false;
+    } else {
+        foreach (['title', 'purpose', 'trigger', 'completion'] as $key) if (!is_string($data[$key] ?? null)) return false;
+        $ids = [];
+        foreach ($data['steps'] as $step) {
+            if (!is_array($step) || !is_string($step['action'] ?? null) || !is_scalar($step['id'] ?? null)) return false;
+            $id = (string)$step['id'];
+            if ($id === '' || isset($ids[$id])) return false;
+            $ids[$id] = true;
+            foreach (['role', 'tool', 'approval', 'handoff'] as $key) if (isset($step[$key]) && !is_string($step[$key])) return false;
+            foreach (['sources', 'branches'] as $key) if (isset($step[$key]) && !is_array($step[$key])) return false;
+            foreach ($step['sources'] ?? [] as $source) if (!is_int($source) && !(is_string($source) && ctype_digit($source))) return false;
+            foreach ($step['branches'] ?? [] as $branch) if (!is_array($branch) || !is_string($branch['label'] ?? null) || !is_scalar($branch['goto'] ?? null)) return false;
+        }
+    }
+    return true;
 }
 
 function wa_extract_json($text) {
@@ -244,6 +283,22 @@ function wa_extract_json($text) {
 /* ---------- chunking ---------- */
 
 function wa_build_chunks($messages, $maxChars = WA_MAX_CHUNK_CHARS) {
+    $expanded = [];
+    foreach ($messages as $m) {
+        $limit = max(4, $maxChars - strlen($m['datetime']) - strlen($m['sender']) - 16);
+        $text = $m['text'];
+        while (strlen($text) > $limit) {
+            $part = substr($text, 0, $limit);
+            while (!mb_check_encoding_soft($part)) $part = substr($part, 0, -1);
+            $piece = $m;
+            $piece['text'] = $part;
+            $expanded[] = $piece;
+            $text = substr($text, strlen($part));
+        }
+        $m['text'] = $text;
+        $expanded[] = $m;
+    }
+    $messages = $expanded;
     $chunks = [];
     $cur = [];
     $curLen = 0;
@@ -363,9 +418,13 @@ function wa_finalize_report($report, $messages) {
     foreach ($messages as $m) $validIds[$m['id']] = true;
     $allRefs = [];
     $steps = [];
+    $idMap = [];
+    foreach ($report['steps'] as $st) {
+        if (is_array($st) && is_string($st['action'] ?? null) && trim($st['action']) !== '') $idMap[(string)($st['id'] ?? count($idMap) + 1)] = (string)(count($idMap) + 1);
+    }
     foreach ($report['steps'] as $i => $st) {
         if (!is_array($st) || !isset($st['action']) || trim((string)$st['action']) === '') continue;
-        $id = (string)($i + 1);
+        $id = (string)(count($steps) + 1);
         $srcs = [];
         if (isset($st['sources']) && is_array($st['sources'])) {
             foreach ($st['sources'] as $sid) {
@@ -377,7 +436,12 @@ function wa_finalize_report($report, $messages) {
         if (!empty($st['decision']) && isset($st['branches']) && is_array($st['branches'])) {
             foreach ($st['branches'] as $b) {
                 if (is_array($b) && isset($b['label'])) {
-                    $branches[] = ['label' => trim((string)$b['label']), 'goto' => (string)($b['goto'] ?? '')];
+                    $target = $idMap[(string)($b['goto'] ?? '')] ?? null;
+                    if ($target === null) {
+                        $report['needsClarification'][] = 'Which step should the branch "' . trim((string)$b['label']) . '" lead to?';
+                        continue;
+                    }
+                    $branches[] = ['label' => trim((string)$b['label']), 'goto' => $target];
                 }
             }
         }
@@ -414,22 +478,23 @@ function wa_finalize_report($report, $messages) {
 function wa_excerpt($text, $max = 240) {
     $text = preg_replace('/\s+/u', ' ', trim($text));
     if (mb_strlen_soft($text) > $max) {
-        $text = substr($text, 0, $max) . '…';
+        $text = preg_replace('/^(.{0,' . $max . '}).*$/us', '$1', $text) . '…';
     }
     return $text;
 }
 
 function mb_strlen_soft($s) {
     if (function_exists('mb_strlen')) return mb_strlen($s, 'UTF-8');
-    return strlen($s);
+    return preg_match_all('/./us', $s);
 }
 
 /* ---------- status / atomic file IO ---------- */
 
 function wa_write_json($path, $data) {
     $tmp = $path . '.tmp';
-    file_put_contents($tmp, json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
-    rename($tmp, $path);
+    $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+    if (file_put_contents($tmp, $json, LOCK_EX) === false || !rename($tmp, $path)) throw new RuntimeException('Could not save analysis data. Check server storage permissions.');
+    @chmod($path, 0600);
 }
 
 function wa_update_status($jobDir, $fields) {
